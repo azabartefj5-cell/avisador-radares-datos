@@ -8,6 +8,7 @@ Avisador de radares, y la tarea que la mantiene al día.
 - `herramientas/generar_radares.py`: cruza las listas oficiales (DGT y Servei Català de Trànsit) con el mapa de OpenStreetMap.
 - `herramientas/publicar.py`: comprueba la base nueva y, si tiene sentido, la publica.
 - `herramientas/cache/`: última copia buena de las listas oficiales, por si sus servidores no responden.
+- `herramientas/generar_limites.py`: límites de velocidad de todas las vías, en teselas (rama `limites`).
 - `.github/workflows/actualizar.yml`: la tarea programada (lunes y jueves).
 
 La app consulta `version.json` una vez al día. Si la base ha cambiado, la descarga, la
@@ -23,6 +24,9 @@ Ve a la pestaña *Actions*, abre **Actualizar radares** y pulsa **Run workflow**
   datos reutilizables citando la fuente.
 - Radares fijos de Cataluña: Servei Català de Trànsit
   ([transit.gencat.cat](https://transit.gencat.cat)), datos abiertos de la Generalitat de Catalunya.
+- Cámaras de cinturón y móvil, semáforo y stop, y tramos de vigilancia con radar móvil: informes
+  «Equipos y tramos de vigilancia» de la DGT ([dgt.es](https://www.dgt.es)).
+- Kilómetros oficiales para situar esos puntos: CartoCiudad, © Instituto Geográfico Nacional (CC BY 4.0).
 - Radares, carreteras e hitos kilométricos: © colaboradores de
   [OpenStreetMap](https://www.openstreetmap.org/copyright), bajo licencia
   [ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/).

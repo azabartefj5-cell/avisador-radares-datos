@@ -46,6 +46,11 @@ import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # módulos hermanos (también con python -I)
+import informes_dgt  # noqa: E402
+import pk_oficiales  # noqa: E402
+import localizar_pk  # noqa: E402
+
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE = os.path.join(RAIZ, "herramientas", "cache")
 SALIDA = os.path.join(RAIZ, "build", "radares.json")  # la app la incluye copiándola a app/src/main/assets
@@ -578,8 +583,8 @@ def leer_pbf_nodos(ruta):
     return camaras, hitos
 
 
-def leer_pbf_vias(ruta, centros, radio):
-    """Carreteras de coche con algún punto a menos de ~radio metros de alguno de los centros."""
+def leer_pbf_vias(ruta, centros, radio, refs_enteras=frozenset()):
+    """Carreteras de coche cerca de los centros, más todas las vías con alguna de las refs_enteras."""
     import osmium
     patron = re.compile(VIAS)
     celda = 0.01
@@ -604,7 +609,8 @@ def leer_pbf_vias(ruta, centros, radio):
         if not all(nd.location.valid() for nd in w.nodes):
             continue  # vía cortada por el borde del fichero
         puntos = [(nd.location.lat, nd.location.lon) for nd in w.nodes]
-        if not any((math.floor(la / celda), math.floor(lo / celda)) in zona for la, lo in puntos):
+        cerca = any((math.floor(la / celda), math.floor(lo / celda)) in zona for la, lo in puntos)
+        if not cerca and not (refs_enteras and w.tags.get("ref") and refs_de({"ref": w.tags.get("ref")}) & refs_enteras):
             continue
         vias.append({"type": "way", "id": w.id, "nodes": [nd.ref for nd in w.nodes], "tags": _etiquetas(w),
                      "geometry": [{"lat": la, "lon": lo} for la, lo in puntos]})
@@ -659,6 +665,18 @@ def unico_sentido_cercano(p, lista, coords, cercana):
 
 # ----------------------------------------------------------------------------- proceso principal
 
+# Clases de aviso: R radar de velocidad (fijo o tramo), S cámara de semáforo en rojo,
+# C cámara de cinturón y móvil, P cámara de stop. Las zonas de radar móvil van aparte.
+CLASE_OSM = {"semáforo en rojo": "S", "cinturón": "C"}
+
+
+def _ids_unicos(lista):
+    vistos = Counter()
+    for r in lista:
+        vistos[r["id"]] += 1
+        if vistos[r["id"]] > 1:
+            r["id"] += f"-{vistos[r['id']]}"
+
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -666,7 +684,9 @@ def main():
     argp.add_argument("--pbf", required=True, help="fichero .osm.pbf de OpenStreetMap (Geofabrik)")
     argp.add_argument("--salida", default=SALIDA, help="dónde escribir radares.json")
     argp.add_argument("--zona", help="solo los radares dentro de lat1,lon1,lat2,lon2 (para pruebas con un fichero regional)")
-    argp.add_argument("--sin-descargas", action="store_true", help="usa las copias guardadas de la DGT y del SCT")
+    argp.add_argument("--sin-descargas", action="store_true", help="usa las copias guardadas de las listas oficiales")
+    argp.add_argument("--provincia", help="solo las filas de los informes DGT de esta provincia (pruebas)")
+    argp.add_argument("--sin-pk-oficiales", action="store_true", help="no consultar CartoCiudad (solo su caché)")
     args = argp.parse_args()
     os.makedirs(CACHE, exist_ok=True)
     inicio = time.monotonic()
@@ -678,29 +698,46 @@ def main():
     ruta_dgt = os.path.join(CACHE, "dgt_radares.xml")
     ruta_sct = os.path.join(CACHE, "sct_radares.txt")
     if not args.sin_descargas:
-        print("Descargando radares de la DGT y del Servei Català de Trànsit…", flush=True)
+        print("Descargando las listas oficiales (DGT y Servei Català de Trànsit)…", flush=True)
         descargar_con_copia(URL_DGT, ruta_dgt, lambda d: b"predefinedLocation" in d, "la DGT")
         descargar_con_copia(URL_SCT, ruta_sct, lambda d: d.count(b"\n") > 50, "el SCT")
+        texto_velocidad, texto_equipos = informes_dgt.obtener_informes(CACHE)
+    else:
+        texto_velocidad = informes_dgt._texto_pdf(os.path.join(CACHE, "dgt_velocidad.pdf"))
+        texto_equipos = informes_dgt._texto_pdf(os.path.join(CACHE, "dgt_equipos.pdf"))
     radares, publicado_dgt = leer_dgt(ruta_dgt)
     sct = leer_sct(ruta_sct)
-    print(f"DGT: {sum(r['tipo'] == 'F' for r in radares)} fijos, {sum(r['tipo'] == 'T' for r in radares)} tramos "
+    informe = informes_dgt.leer_informe_velocidad(texto_velocidad)
+    equipos = informes_dgt.leer_equipos(texto_equipos)
+    print(f"DGT (DATEX): {sum(r['tipo'] == 'F' for r in radares)} fijos, {sum(r['tipo'] == 'T' for r in radares)} tramos "
           f"(publicado {publicado_dgt}) · SCT: {len(sct)} fijos")
+    print(f"DGT (informes): {Counter(f['tipo'] for f in informe)} (F fijo, T tramo, M zona de radar móvil) · "
+          f"cámaras {Counter(e['clase'] for e in equipos)} (C cinturón y móvil, S semáforo, P stop)")
+    if args.provincia:
+        informe = [f for f in informe if pk_oficiales.misma_provincia(f["provincia"], args.provincia)]
+        equipos = [e for e in equipos if pk_oficiales.misma_provincia(e["provincia"], args.provincia)]
     radares += sct
+    for r in radares:
+        r["clase"] = "R"
 
-    # 2. OSM: radares e hitos
+    # 2. OSM: radares, cámaras e hitos
     print(f"{reloj()} Leyendo radares e hitos del mapa…", flush=True)
     camaras, nodos_hito = leer_pbf_nodos(args.pbf)
-    descartes = Counter()
-    validas = []
+    descartes, validas = Counter(), []
     for c in camaras:
         motivo = motivo_descarte(c["tags"])
-        if motivo:
+        if motivo in CLASE_OSM:
+            c["clase"] = CLASE_OSM[motivo]  # no es un radar de velocidad, pero sí una cámara que avisar
+            validas.append(c)
+        elif motivo:
             descartes[motivo] += 1
         else:
+            c["clase"] = "R"
             validas.append(c)
     camaras = validas
-    print(f"OSM: {len(camaras)} radares válidos; descartados {sum(descartes.values())}: {dict(descartes)}")
+    print(f"OSM: {Counter(c['clase'] for c in camaras)} válidos; descartados {sum(descartes.values())}: {dict(descartes)}")
 
+    dentro = None
     if args.zona:
         la1, lo1, la2, lo2 = (float(x) for x in args.zona.split(","))
 
@@ -711,6 +748,7 @@ def main():
         camaras = [c for c in camaras if dentro((c["lat"], c["lon"]))]
 
     hitos = indice_hitos(nodos_hito)
+    hitos_osm = {k: list(v) for k, v in hitos.items()}
     # Los propios radares oficiales son "hitos": coordenadas con su punto kilométrico oficial.
     for r in radares:
         if r.get("carretera") and r.get("pk") is not None:
@@ -719,12 +757,61 @@ def main():
                 hitos[normalizar_ref(r["carretera"])].append((r["fin"], r["pk_fin"]))
     comprobar_tramos([r for r in radares if r["fuente"] == "DGT"], hitos)
 
-    # 3. Carreteras alrededor de todos los radares
-    print(f"{reloj()} Leyendo las carreteras alrededor de los radares…", flush=True)
+    # 3. Carreteras: alrededor de cada radar y, enteras, las de los informes (para localizar sus PK)
+    print(f"{reloj()} Leyendo las carreteras…", flush=True)
     centros = [r["punto"] for r in radares] + [r["fin"] for r in radares if r.get("fin")] + [(c["lat"], c["lon"]) for c in camaras]
+    refs_informes = {normalizar_ref(f["carretera"]) for f in informe + equipos}
     red = Red()
-    red.anadir(leer_pbf_vias(args.pbf, centros, RADIO_RED))
+    red.anadir(leer_pbf_vias(args.pbf, centros, RADIO_RED, refs_informes))
     print(f"{reloj()} {len(red.vias)} tramos de carretera cargados")
+
+    # 4. Localizar por PK lo que solo viene en los informes, con los kilómetros oficiales del IGN como anclas
+    pendientes = _filas_pendientes(informe, equipos, radares)
+    pks = pk_oficiales.PkOficiales(os.path.join(CACHE, "pk_cartociudad.json"), sin_red=args.sin_pk_oficiales)
+    anclas_ign = 0
+    pedidos = {}
+    for ref, pk, provincia in sorted({(f["carretera"], p, f["provincia"]) for _, f, lista in pendientes for p in lista}):
+        # Al menos dos km enteros alrededor: primero los inmediatos y, si faltan (inicio o final de
+        # carretera, km no publicado), los siguientes hacia cada lado.
+        orden = []
+        for paso in range(4):
+            orden += [math.floor(pk) - paso, math.ceil(pk) + paso]
+        encontrados = set()
+        for km in dict.fromkeys(k for k in orden if k >= 0):
+            if (ref, km, provincia) not in pedidos:
+                pedidos[(ref, km, provincia)] = pks.punto(ref, km, provincia)
+                if pedidos[(ref, km, provincia)] is not None:
+                    hitos[normalizar_ref(ref)].append((pedidos[(ref, km, provincia)], float(km)))
+                    anclas_ign += 1
+            if pedidos[(ref, km, provincia)] is not None:
+                encontrados.add(km)
+            if len(encontrados) >= 2:
+                break
+    pks.guardar()
+    print(f"{reloj()} Kilómetros oficiales (IGN/CartoCiudad): {anclas_ign} anclas, {pks.consultas} consultas nuevas"
+          f"{', SIN CONEXIÓN' if pks.fallos_red else ''}")
+    localizador = localizar_pk.Localizador(red.vias.values(), hitos, normalizar_ref, refs_de)
+    _comprobar_localizador(red, hitos_osm, radares)
+    nuevos, sin_localizar = _anadir_desde_informes(localizador, pendientes)
+    if dentro:
+        nuevos = [r for r in nuevos if dentro(r["punto"])]
+    radares += nuevos
+    _ids_unicos(radares)
+    print(f"Informes DGT: {Counter((r['clase'], r['tipo']) for r in nuevos)} añadidos que no estaban en DATEX; "
+          f"sin localizar {dict(sin_localizar)}")
+    zonas, zonas_fallidas = [], 0
+    for i, f in enumerate(x for x in informe if x["tipo"] == "M"):
+        recorrido = localizador.recorrido(f["carretera"], f["pk"], f["pk_fin"])
+        if recorrido is None:
+            zonas_fallidas += 1
+            continue
+        if dentro and not any(dentro(p) for p in recorrido):
+            continue
+        zonas.append({"id": f"ZM-{normalizar_ref(f['carretera'])}-{f['pk']:g}", "c": f["carretera"],
+                      "pi": f["pk"], "pf": f["pk_fin"], "g": codificar_polilinea(simplificar(recorrido, 8.0))})
+    _ids_unicos(zonas)
+    print(f"{reloj()} Zonas de radar móvil: {len(zonas)} ({sum(z['pf'] - z['pi'] for z in zonas):.0f} km); sin localizar {zonas_fallidas}")
+
     ids_camara = {c["id"] for c in camaras}
     via_de_nodo = {}
     for via in red.vias.values():
@@ -732,16 +819,16 @@ def main():
             if n in ids_camara:
                 via_de_nodo.setdefault(n, via)
 
-    # 4. Emparejar radares oficiales con OSM (mismo lugar y sentido compatible); el resto de OSM, «posibles»
+    # 5. Emparejar lo oficial con OSM (misma clase, mismo lugar, sentido compatible); el resto de OSM, «posibles»
     rumbo_camara = {c["id"]: rumbo_osm(c, via_de_nodo, red.coords) for c in camaras}
     usadas = set()
     for r in radares:
         r["oficial"] = True
-        r["rumbo_aprox"] = rumbo_dgt_aproximado(r, hitos)  # DGT y tramos del SCT: PK oficial + hitos
+        r["rumbo_aprox"] = rumbo_dgt_aproximado(r, hitos)  # DGT, SCT e informes: PK oficial + hitos
 
         def compatible(c):
             rc = rumbo_camara[c["id"]]
-            return rc is None or r["rumbo_aprox"] is None or dif_angulo(rc, r["rumbo_aprox"]) <= 90
+            return c["clase"] == r["clase"] and (rc is None or r["rumbo_aprox"] is None or dif_angulo(rc, r["rumbo_aprox"]) <= 90)
 
         if r["tipo"] == "T":
             for c in camaras:
@@ -750,129 +837,40 @@ def main():
                     usadas.add(c["id"])
             continue
         candidatas = sorted((distancia((c["lat"], c["lon"]), r["punto"]), c["id"], c) for c in camaras
-                            if c["id"] not in usadas and compatible(c) and abs(c["lat"] - r["punto"][0]) < 0.002)
-        candidatas = [x for x in candidatas if x[0] < 120]
+                            if c["id"] not in usadas and compatible(c) and abs(c["lat"] - r["punto"][0]) < 0.003)
+        candidatas = [x for x in candidatas if x[0] < (250 if r.get("localizado") else 120)]
         if candidatas:
             r["osm"] = candidatas[0][2]
             usadas.add(candidatas[0][1])
+            if r.get("localizado"):  # el punto del mapa es más preciso que el calculado por PK
+                r["punto"] = (r["osm"]["lat"], r["osm"]["lon"])
     for c in camaras:
         if c["id"] in usadas:
             continue
-        radares.append({"id": f"OSM-{c['id']}", "tipo": "F", "fuente": "OSM", "punto": (c["lat"], c["lon"]),
+        radares.append({"id": f"OSM-{c['id']}", "tipo": "F", "fuente": "OSM", "clase": c["clase"], "punto": (c["lat"], c["lon"]),
                         "carretera": None, "pk": None, "relativo": None, "sentido": None, "osm": c,
                         "oficial": False, "rumbo_aprox": None})
     for r in radares:
         r["limite"] = r.get("limite_oficial") or (numero(r["osm"]["tags"].get("maxspeed")) if "osm" in r else None)
-    print(f"Total: {len(radares)} radares ({sum(r['oficial'] for r in radares)} oficiales, "
-          f"{sum(not r['oficial'] for r in radares)} posibles, solo en OSM)")
+    print(f"Total: {len(radares)} puntos ({sum(r['oficial'] for r in radares)} oficiales, "
+          f"{sum(not r['oficial'] for r in radares)} posibles, solo en OSM) · por clase {Counter(r['clase'] for r in radares)}")
 
-    # 5. Carretera, sentido, límite y caminos de aproximación de cada radar
+    # 6. Carretera, sentido, límite y caminos de aproximación de cada punto
     print(f"{reloj()} Calculando sentidos y aproximaciones…", flush=True)
     metodos = Counter()
-    salida = []
-    for r in radares:
-        p = r["punto"]
-        entrantes, lista = aristas_dirigidas(red.vias_cerca(p, RADIO_RED))
-        via_osm = via_de_nodo.get(r["osm"]["id"]) if "osm" in r else None
-        if r.get("carretera"):
-            clave = ("ref", frozenset({normalizar_ref(r["carretera"])}))
-        elif via_osm is not None:
-            clave = clave_carretera(via_osm.get("tags", {}))
-        else:
-            cercana = arista_mas_cercana(p, [a for a in lista if clave_carretera(a[2].get("tags", {}))], red.coords)
-            clave = clave_carretera(cercana[4].get("tags", {})) if cercana else None
-        propia = [a for a in lista if misma_carretera(a[2].get("tags", {}), clave)] if clave else lista
-        max_dist = MAX_DIST_OFICIAL if r["oficial"] else MAX_DIST_RADAR_VIA
-        if not arista_mas_cercana(p, propia, red.coords, max_dist=max_dist):
-            propia = lista  # la carretera indicada no está a mano: cualquier vía junto al radar
-        cercana = arista_mas_cercana(p, propia, red.coords, max_dist=max_dist)
-        if r.get("carretera") is None and cercana is not None:
-            tags = cercana[4].get("tags", {})
-            r["carretera"] = (tags.get("ref") or "").split(";")[0] or tags.get("name")
+    salida = [_procesar(r, red, via_de_nodo, rumbo_camara, metodos) for r in radares]
 
-        # Sentido vigilado: uno seguro (o el más probable) y, si hay dudas, el otro como «dudoso»
-        rumbo_osm_c = rumbo_camara.get(r["osm"]["id"]) if "osm" in r else None
-        seguro, dudosos, metodo = None, [], "desconocido"
-        if r["tipo"] == "T":
-            seguro, metodo = rumbo(r["punto"], r["fin"]), "tramo"
-        elif r["rumbo_aprox"] is not None:
-            seguro, metodo = r["rumbo_aprox"], "dgt_pk"
-            if rumbo_osm_c is not None and dif_angulo(rumbo_osm_c, seguro) > 90:
-                dudosos.append(rumbo_osm_c)  # el mapa dice otra cosa: se avisa también, como posible
-                metodo = "dgt_pk_con_dudas"
-        elif rumbo_osm_c is not None:
-            seguro, metodo = rumbo_osm_c, "osm"
-        elif cercana is not None:
-            unico = unico_sentido_cercano(p, propia, red.coords, cercana)
-            if unico is not None:
-                seguro, metodo = unico, "sentido_unico"
-            else:
-                rb = rumbo(red.coords[cercana[2]], red.coords[cercana[3]])
-                lado = lado_de_la_calzada(p, cercana, red.coords)
-                if lado is not None:
-                    seguro, metodo = lado, "lado_calzada"
-                    dudosos.append((lado + 180) % 360)
-                else:
-                    dudosos += [rb, (rb + 180) % 360]
-        if seguro is not None and cercana is not None:  # alinear con la carretera real junto al radar
-            alineada = arista_mas_cercana(p, propia, red.coords, rumbo_deseado=seguro, tolerancia=90, max_dist=max_dist)
-            if alineada:
-                seguro = rumbo(red.coords[alineada[2]], red.coords[alineada[3]])
-        metodos[metodo] += 1
-
-        def aproximaciones(rb):
-            arista = arista_mas_cercana(p, propia, red.coords, rumbo_deseado=rb, tolerancia=60, max_dist=max_dist)
-            if arista is None:
-                return [], None
-            tags = arista[4].get("tags", {})
-            adelante = arista[4]["nodes"].index(arista[2]) < arista[4]["nodes"].index(arista[3])
-            limite = numero(tags.get("maxspeed:forward" if adelante else "maxspeed:backward")) or numero(tags.get("maxspeed"))
-            return caminos_aproximacion(p, arista, entrantes, red.coords, clave), limite
-
-        ap, limite_via = aproximaciones(seguro) if seguro is not None else ([], None)
-        ap2 = []
-        for rb in dudosos:
-            if seguro is not None and dif_angulo(rb, seguro) < 60:
-                continue
-            caminos, lim = aproximaciones(rb)
-            ap2 += caminos
-            limite_via = limite_via or lim
-        limite = r.get("limite") or limite_via
-
-        item = {"id": r["id"], "t": r["tipo"], "la": round(p[0], 6), "lo": round(p[1], 6), "f": r["fuente"]}
-        if r["oficial"]:
-            item["o"] = 1
-        if r.get("carretera"):
-            item["c"] = r["carretera"]
-        if r.get("pk") is not None:
-            item["pk"] = round(r["pk"], 2)
-        if r.get("sentido"):
-            item["s"] = r["sentido"]
-        if seguro is not None:
-            item["r"] = round(seguro, 1)
-        if limite:
-            item["lim"] = limite
-        if r["tipo"] == "T":
-            item["fla"], item["flo"] = round(r["fin"][0], 6), round(r["fin"][1], 6)
-            if r.get("pk_fin") is not None and r.get("pk") is not None:
-                item["len"] = int(abs(r["pk_fin"] - r["pk"]) * 1000)
-            else:
-                item["len"] = int(distancia(p, r["fin"]))
-        if ap:
-            item["ap"] = ap
-        if ap2:
-            item["ap2"] = ap2
-        salida.append(item)
-
-    # 6. Guardar
+    # 7. Guardar: "radares" solo lleva radares de velocidad (las apps antiguas no conocen las cámaras)
     ruta_salida = os.path.abspath(args.salida)
     os.makedirs(os.path.dirname(ruta_salida), exist_ok=True)
     resultado = {
         "version": 1,
         "generado": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "dgt_publicado": publicado_dgt,
-        "atribucion": "Radares: DGT (nap.dgt.es), Servei Català de Trànsit y © colaboradores de OpenStreetMap (ODbL)",
-        "radares": salida,
+        "atribucion": "Radares: DGT (nap.dgt.es y dgt.es), Servei Català de Trànsit y © colaboradores de OpenStreetMap (ODbL)",
+        "radares": [s for s in salida if s.get("k", "R") == "R"],
+        "camaras": [s for s in salida if s.get("k", "R") != "R"],
+        "zonas": zonas,
     }
     temporal = ruta_salida + ".tmp"
     with open(temporal, "w", encoding="utf-8") as f:
@@ -881,14 +879,195 @@ def main():
 
     con_ap = sum(1 for s in salida if "ap" in s or "ap2" in s)
     print(f"\n{reloj()} Resumen")
-    print(f"  Radares: {len(salida)}  (fijos {sum(s['t'] == 'F' for s in salida)}, tramos {sum(s['t'] == 'T' for s in salida)}, "
-          f"oficiales {sum('o' in s for s in salida)})")
+    print(f"  Radares: {len(resultado['radares'])} (tramos {sum(s['t'] == 'T' for s in resultado['radares'])}, "
+          f"oficiales {sum('o' in s for s in resultado['radares'])}) · cámaras: {Counter(s['k'] for s in resultado['camaras'])} "
+          f"(oficiales {sum('o' in s for s in resultado['camaras'])}) · zonas de radar móvil: {len(zonas)}")
     print(f"  Con camino de aproximación: {con_ap} ({100 * con_ap // max(1, len(salida))} %)")
     print(f"  Con sentido seguro o probable: {sum('ap' in s for s in salida)} · solo dudosos: "
           f"{sum('ap2' in s and 'ap' not in s for s in salida)}")
     print(f"  Con límite de velocidad: {sum(1 for s in salida if 'lim' in s)}")
     print(f"  Origen del sentido vigilado: {dict(metodos)}")
     print(f"  Fichero: {ruta_salida} ({os.path.getsize(ruta_salida) // 1024} KB)")
+
+
+def _comprobar_localizador(red, hitos_osm, radares):
+    """Mide el error del cálculo por PK con los radares DGT, cuya posición real se conoce."""
+    loc = localizar_pk.Localizador(red.vias.values(), hitos_osm, normalizar_ref, refs_de)
+    errores = []
+    for r in radares:
+        if r["fuente"] == "DGT" and r["tipo"] == "F" and r.get("carretera") and r.get("pk") is not None:
+            p = loc.punto(r["carretera"], r["pk"])
+            if p is not None:
+                errores.append(distancia(p, r["punto"]))
+    if errores:
+        errores.sort()
+        n = len(errores)
+        print(f"  Cálculo por PK (solo con hitos de OSM) contra {n} radares DGT: mediana {errores[n // 2]:.0f} m, "
+              f"80 % < {errores[int(n * 0.8)]:.0f} m, 95 % < {errores[int(n * 0.95)]:.0f} m")
+
+
+def _filas_pendientes(informe, equipos, radares):
+    """
+    Lo que hay que situar por PK: [(tipo, fila, [PK necesarios])]. Los radares fijos y tramos
+    del informe que ya están en DATEX (con coordenadas) no hacen falta.
+    """
+    conocidos = defaultdict(list)
+    for r in radares:
+        if r["fuente"] == "DGT" and r.get("carretera") and r.get("pk") is not None:
+            conocidos[(normalizar_ref(r["carretera"]), r["tipo"])].append(r)
+
+    def ya_esta(ref, tipo, pks):
+        return any(abs(pk_r - pk) <= 0.3 for r in conocidos[(ref, tipo)]
+                   for pk_r in (r["pk"], r.get("pk_fin")) if pk_r is not None for pk in pks)
+
+    pendientes = []
+    for f in informe:
+        ref = normalizar_ref(f["carretera"])
+        if f["tipo"] == "F" and not ya_esta(ref, "F", [f["pk"]]):
+            pendientes.append(("F", f, [f["pk"]]))
+        elif f["tipo"] == "T" and f.get("longitud_m"):
+            # El PK del informe es el final del tramo en el sentido de la marcha.
+            largo = f["longitud_m"] / 1000
+            pk_ini = round(f["pk"] - largo if f["sentido"] == "C" else f["pk"] + largo, 3)
+            if not ya_esta(ref, "T", [pk_ini, f["pk"]]):
+                pendientes.append(("T", f, [pk_ini, f["pk"]]))
+        elif f["tipo"] == "M" and f.get("pk_fin") is not None:
+            pendientes.append(("M", f, [f["pk"], f["pk_fin"]]))
+    for e in equipos:
+        pendientes.append(("E", e, [e["pk"]]))
+    return pendientes
+
+
+def _anadir_desde_informes(localizador, pendientes):
+    """Radares fijos y tramos de los informes que no están en DATEX, y todas las cámaras."""
+    nuevos, sin_localizar = [], Counter()
+    for tipo, f, pks in pendientes:
+        ref = normalizar_ref(f["carretera"])
+        relativo = {"C": "positive", "D": "negative"}.get(f["sentido"])
+        if tipo == "F":
+            p = localizador.punto(f["carretera"], f["pk"])
+            if p is None:
+                sin_localizar["radar fijo"] += 1
+                continue
+            nuevos.append({"id": f"DGTI-{ref}-{f['pk']:g}-{f['sentido']}", "tipo": "F", "fuente": "DGT", "clase": "R",
+                           "punto": p, "carretera": f["carretera"], "pk": f["pk"], "relativo": relativo,
+                           "sentido": None, "localizado": True})
+        elif tipo == "T":
+            pk_ini, pk_fin = pks
+            a, b = localizador.punto(f["carretera"], pk_ini), localizador.punto(f["carretera"], pk_fin)
+            if a is None or b is None:
+                sin_localizar["tramo"] += 1
+                continue
+            nuevos.append({"id": f"DGTI-T-{ref}-{pk_ini:g}-{f['sentido']}", "tipo": "T", "fuente": "DGT", "clase": "R",
+                           "punto": a, "fin": b, "carretera": f["carretera"], "pk": pk_ini, "pk_fin": pk_fin,
+                           "relativo": relativo, "sentido": None, "localizado": True})
+        elif tipo == "E":
+            p = localizador.punto(f["carretera"], f["pk"])
+            if p is None:
+                sin_localizar[f"cámara {f['clase']}"] += 1
+                continue
+            nuevos.append({"id": f"DGTC-{ref}-{f['pk']:g}-{f['sentido']}", "tipo": "F", "fuente": "DGT",
+                           "clase": f["clase"], "punto": p, "carretera": f["carretera"], "pk": f["pk"],
+                           "relativo": relativo, "sentido": None, "localizado": True})
+    return nuevos, sin_localizar
+
+
+def _procesar(r, red, via_de_nodo, rumbo_camara, metodos):
+    """Carretera, sentido vigilado, límite y aproximaciones de un radar o cámara, en el formato de la app."""
+    p = r["punto"]
+    entrantes, lista = aristas_dirigidas(red.vias_cerca(p, RADIO_RED))
+    via_osm = via_de_nodo.get(r["osm"]["id"]) if "osm" in r else None
+    if r.get("carretera"):
+        clave = ("ref", frozenset({normalizar_ref(r["carretera"])}))
+    elif via_osm is not None:
+        clave = clave_carretera(via_osm.get("tags", {}))
+    else:
+        cercana = arista_mas_cercana(p, [a for a in lista if clave_carretera(a[2].get("tags", {}))], red.coords)
+        clave = clave_carretera(cercana[4].get("tags", {})) if cercana else None
+    propia = [a for a in lista if misma_carretera(a[2].get("tags", {}), clave)] if clave else lista
+    max_dist = MAX_DIST_OFICIAL if r["oficial"] else MAX_DIST_RADAR_VIA
+    if not arista_mas_cercana(p, propia, red.coords, max_dist=max_dist):
+        propia = lista  # la carretera indicada no está a mano: cualquier vía junto al radar
+    cercana = arista_mas_cercana(p, propia, red.coords, max_dist=max_dist)
+    if r.get("carretera") is None and cercana is not None:
+        tags = cercana[4].get("tags", {})
+        r["carretera"] = (tags.get("ref") or "").split(";")[0] or tags.get("name")
+
+    # Sentido vigilado: uno seguro (o el más probable) y, si hay dudas, el otro como «dudoso»
+    rumbo_osm_c = rumbo_camara.get(r["osm"]["id"]) if "osm" in r else None
+    seguro, dudosos, metodo = None, [], "desconocido"
+    if r["tipo"] == "T":
+        seguro, metodo = rumbo(r["punto"], r["fin"]), "tramo"
+    elif r["rumbo_aprox"] is not None:
+        seguro, metodo = r["rumbo_aprox"], "dgt_pk"
+        if rumbo_osm_c is not None and dif_angulo(rumbo_osm_c, seguro) > 90:
+            dudosos.append(rumbo_osm_c)  # el mapa dice otra cosa: se avisa también, como posible
+            metodo = "dgt_pk_con_dudas"
+    elif rumbo_osm_c is not None:
+        seguro, metodo = rumbo_osm_c, "osm"
+    elif cercana is not None:
+        unico = unico_sentido_cercano(p, propia, red.coords, cercana)
+        if unico is not None:
+            seguro, metodo = unico, "sentido_unico"
+        else:
+            rb = rumbo(red.coords[cercana[2]], red.coords[cercana[3]])
+            lado = lado_de_la_calzada(p, cercana, red.coords)
+            if lado is not None:
+                seguro, metodo = lado, "lado_calzada"
+                dudosos.append((lado + 180) % 360)
+            else:
+                dudosos += [rb, (rb + 180) % 360]
+    if seguro is not None and cercana is not None:  # alinear con la carretera real junto al radar
+        alineada = arista_mas_cercana(p, propia, red.coords, rumbo_deseado=seguro, tolerancia=90, max_dist=max_dist)
+        if alineada:
+            seguro = rumbo(red.coords[alineada[2]], red.coords[alineada[3]])
+    metodos[metodo] += 1
+
+    def aproximaciones(rb):
+        arista = arista_mas_cercana(p, propia, red.coords, rumbo_deseado=rb, tolerancia=60, max_dist=max_dist)
+        if arista is None:
+            return [], None
+        tags = arista[4].get("tags", {})
+        adelante = arista[4]["nodes"].index(arista[2]) < arista[4]["nodes"].index(arista[3])
+        limite = numero(tags.get("maxspeed:forward" if adelante else "maxspeed:backward")) or numero(tags.get("maxspeed"))
+        return caminos_aproximacion(p, arista, entrantes, red.coords, clave), limite
+
+    ap, limite_via = aproximaciones(seguro) if seguro is not None else ([], None)
+    ap2 = []
+    for rb in dudosos:
+        if seguro is not None and dif_angulo(rb, seguro) < 60:
+            continue
+        caminos, lim = aproximaciones(rb)
+        ap2 += caminos
+        limite_via = limite_via or lim
+    limite = r.get("limite") or limite_via
+
+    item = {"id": r["id"], "t": r["tipo"], "la": round(p[0], 6), "lo": round(p[1], 6), "f": r["fuente"]}
+    if r["clase"] != "R":
+        item["k"] = r["clase"]
+    if r["oficial"]:
+        item["o"] = 1
+    if r.get("carretera"):
+        item["c"] = r["carretera"]
+    if r.get("pk") is not None:
+        item["pk"] = round(r["pk"], 2)
+    if r.get("sentido"):
+        item["s"] = r["sentido"]
+    if seguro is not None:
+        item["r"] = round(seguro, 1)
+    if limite:
+        item["lim"] = limite
+    if r["tipo"] == "T":
+        item["fla"], item["flo"] = round(r["fin"][0], 6), round(r["fin"][1], 6)
+        if r.get("pk_fin") is not None and r.get("pk") is not None:
+            item["len"] = int(abs(r["pk_fin"] - r["pk"]) * 1000)
+        else:
+            item["len"] = int(distancia(p, r["fin"]))
+    if ap:
+        item["ap"] = ap
+    if ap2:
+        item["ap2"] = ap2
+    return item
 
 
 if __name__ == "__main__":

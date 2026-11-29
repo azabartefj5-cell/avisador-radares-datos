@@ -1,8 +1,11 @@
 # Actualiza la base de radares dos veces por semana y la publica en datos/.
 # Los móviles consultan datos/version.json una vez al día y bajan la base si ha cambiado.
 #
-# - Listas oficiales: DGT y Servei Català de Trànsit (si no responden, se usa la última copia).
+# - Listas oficiales: DGT (radares, tramos, zonas de radar móvil y cámaras) y Servei Català de
+#   Trànsit. Si no responden, se usa la última copia buena.
+# - Kilómetros oficiales del IGN (CartoCiudad) para situar lo que la DGT publica por PK (con caché).
 # - Mapa: el fichero de OpenStreetMap de España de Geofabrik (se renueva cada día).
+# - Límites de velocidad: teselas en la rama «limites» (se reescribe entera, sin historial).
 # - Si la base nueva parece rota, publicar.py la rechaza y los móviles siguen con la anterior.
 # - Si algo falla, GitHub avisa por correo al dueño del repositorio.
 # - Cada ejecución hace un commit (al menos la fecha de comprobación), así GitHub no
@@ -24,7 +27,7 @@ concurrency:
 jobs:
   actualizar:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 170
     steps:
       - uses: actions/checkout@v5
 
@@ -35,7 +38,7 @@ jobs:
       - name: Instalar herramientas
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq osmium-tool
+          sudo apt-get install -y -qq osmium-tool poppler-utils
           pip install --quiet "osmium>=4.0"
 
       - name: Descargar el mapa de España (OpenStreetMap, Geofabrik)
@@ -51,6 +54,19 @@ jobs:
 
       - name: Comprobar y publicar
         run: python -I herramientas/publicar.py --entrada build/radares.json --destino datos
+
+      - name: Límites de velocidad (rama limites)
+        run: |
+          python -I herramientas/generar_limites.py --pbf build/carreteras.osm.pbf --salida build/limites
+          n=$(ls build/limites/t | wc -l)
+          if [ "$n" -lt 1500 ]; then echo "Solo $n teselas: no se publican"; exit 1; fi
+          cd build/limites
+          git init -q -b limites
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Límites de velocidad $(date -u +%F)"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" limites
 
       - name: Guardar en el repositorio
         if: always()   # aunque falle la publicación, se guardan las copias de las listas oficiales

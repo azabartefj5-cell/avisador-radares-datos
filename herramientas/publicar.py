@@ -117,6 +117,8 @@ def main():
             "radares": len(base["radares"]),
             "con_aproximacion": sum(1 for r in base["radares"] if r.get("ap") or r.get("ap2")),
             "oficiales": sum(1 for r in base["radares"] if r.get("o")),
+            "camaras": len(base.get("camaras", [])),
+            "zonas_radar_movil": len(base.get("zonas", [])),
             "archivo": "radares.json.gz",
             "bytes": len(datos_gz),
             "sha256": hashlib.sha256(datos_gz).hexdigest(),
