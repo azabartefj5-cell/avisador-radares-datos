@@ -1,0 +1,12 @@
+{
+ "formato": 1,
+ "generado": "2026-12-04T05:21:35Z",
+ "tesela_grados": 0.1,
+ "teselas": 5555,
+ "bytes": 36989566,
+ "origen": {
+  "desconocido": 661818,
+  "etiqueta": 457788,
+  "tipo de vía": 1100265
+ }
+}
