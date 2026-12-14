@@ -1,15 +1,15 @@
 {
  "formato": 1,
- "generado": "2026-12-10T18:48:43Z",
+ "generado": "2026-12-14T20:49:31Z",
  "dgt_publicado": "2025-12-18T09:56:52.406+01:00",
- "radares": 2568,
- "con_aproximacion": 2526,
+ "radares": 2562,
+ "con_aproximacion": 2520,
  "oficiales": 1162,
  "camaras": 282,
  "zonas_radar_movil": 808,
  "archivo": "radares.json.gz",
- "bytes": 614477,
- "sha256": "ce972f8589e9c9c094ae09cfbf842efa2cc1c576307d553418332fdfad4edd2a",
- "contenido": "43d8a2d3256320b0155169f392c41ef348be36d34cf452d0208826bdfceea030",
- "comprobado": "2026-12-10T18:48:46Z"
+ "bytes": 613291,
+ "sha256": "b9a680a9d6e3c3d07d326edae473c519755074e61edf9a87f4b4076023c0d018",
+ "contenido": "e7d57a72465bbd70e35361b8297eeb0d061eea1f0e3a199c1f7caa6356981b4d",
+ "comprobado": "2026-12-14T20:49:34Z"
 }
